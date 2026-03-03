@@ -8,7 +8,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from datasets import Dataset
 from langchain_core.documents import Document
+from ragas import evaluate
+from ragas.embeddings import LangchainEmbeddingsWrapper
+from ragas.llms import LangchainLLMWrapper
+from ragas.metrics import AnswerRelevancy, ContextPrecision, ContextRecall, Faithfulness
+
+from gemlift.indexing.embedding.huggingface import get_embedder
 
 logger = logging.getLogger(__name__)
 
@@ -36,21 +43,6 @@ def run_evaluation(
     Returns:
         Dict with metric scores and per-question details.
     """
-    from datasets import Dataset
-    from ragas import evaluate
-    from ragas.metrics import (
-        AnswerRelevancy,
-        ContextPrecision,
-        ContextRecall,
-        Faithfulness,
-    )
-    from langchain_anthropic import ChatAnthropic
-    from ragas.llms import LangchainLLMWrapper
-    from ragas.embeddings import LangchainEmbeddingsWrapper
-
-    from gemlift.indexing.embeddings import get_embedder
-
-    # Build ragas dataset
     questions = []
     answers = []
     contexts = []
@@ -61,12 +53,10 @@ def run_evaluation(
         questions.append(question)
         ground_truths.append(item.get("ground_truth", ""))
 
-        # Retrieve context
         docs: list[Document] = retriever.invoke(question)
         context_texts = [d.page_content for d in docs]
         contexts.append(context_texts)
 
-        # Generate answer
         if docs:
             context_str = "\n\n".join(context_texts)
             prompt = (
@@ -90,7 +80,6 @@ def run_evaluation(
 
         answers.append(answer)
 
-    # Build ragas Dataset
     ragas_data = Dataset.from_dict({
         "question": questions,
         "answer": answers,
@@ -98,7 +87,6 @@ def run_evaluation(
         "ground_truth": ground_truths,
     })
 
-    # Wrap embedder for ragas
     embedder = get_embedder()
     ragas_llm = LangchainLLMWrapper(llm)
     ragas_embeddings = LangchainEmbeddingsWrapper(embedder)

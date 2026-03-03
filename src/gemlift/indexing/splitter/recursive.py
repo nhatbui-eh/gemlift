@@ -1,9 +1,16 @@
-"""Text splitter implementations wrapping LangChain splitters."""
+"""Text splitter implementations: recursive character and semantic."""
 
 from __future__ import annotations
 
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
 from gemlift import config
-from gemlift.interfaces import TextSplitterProtocol
+from gemlift.indexing.splitter.text_splitter import TextSplitterProtocol
+
+try:
+    from langchain_experimental.text_splitter import SemanticChunker
+except ImportError:
+    SemanticChunker = None  # type: ignore[assignment,misc]
 
 
 def get_splitter(
@@ -14,7 +21,7 @@ def get_splitter(
     """Return a text splitter for the given strategy.
 
     Args:
-        strategy: "recursive" or "semantic"
+        strategy: "recursive" or "semantic".
         chunk_size: Override default chunk size.
         chunk_overlap: Override default chunk overlap.
 
@@ -25,18 +32,18 @@ def get_splitter(
     _chunk_overlap = chunk_overlap if chunk_overlap is not None else config.CHUNK_OVERLAP
 
     if strategy == "recursive":
-        from langchain_text_splitters import RecursiveCharacterTextSplitter
-
         return RecursiveCharacterTextSplitter(
             chunk_size=_chunk_size,
             chunk_overlap=_chunk_overlap,
         )
 
     if strategy == "semantic":
-        from langchain_experimental.text_splitter import SemanticChunker
-
-        from gemlift.indexing.embeddings import get_embedder
-
+        if SemanticChunker is None:
+            raise ImportError(
+                "langchain-experimental is required for semantic splitting. "
+                "Run: uv add langchain-experimental"
+            )
+        from gemlift.indexing.embedding.huggingface import get_embedder
         return SemanticChunker(embeddings=get_embedder())
 
     raise ValueError(

@@ -9,6 +9,7 @@ from langgraph.graph import END, StateGraph
 
 from gemlift.agent.nodes import analyze_query, generate_answer, retrieve_context
 from gemlift.agent.state import AgentState
+from gemlift.retrieval.retriever import build_retriever
 
 
 def _should_generate(state: AgentState) -> str:
@@ -28,11 +29,8 @@ def build_query_graph(vector_store: Any, llm: Any) -> Any:
     Returns:
         Compiled LangGraph StateGraph.
     """
-    from gemlift.retrieval.retriever import build_retriever
-
     retriever = build_retriever(vector_store)
 
-    # Bind retriever and llm into node functions
     retrieve_fn = functools.partial(retrieve_context, retriever=retriever)
     generate_fn = functools.partial(generate_answer, llm=llm)
 

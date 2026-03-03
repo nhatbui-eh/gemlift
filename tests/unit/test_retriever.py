@@ -3,7 +3,7 @@
 import pytest
 from langchain_core.documents import Document
 
-from gemlift.indexing.vector_store import get_vector_store
+from gemlift.indexing.repository.chroma import get_vector_store
 from gemlift.retrieval.retriever import build_retriever
 
 

@@ -3,7 +3,7 @@
 import pytest
 from langchain_core.documents import Document
 
-from gemlift.indexing.splitters import get_splitter
+from gemlift.indexing.splitter.recursive import get_splitter
 
 
 def test_get_splitter_returns_recursive_by_default():

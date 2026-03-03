@@ -6,6 +6,16 @@ import logging
 import sys
 
 import click
+from langchain_anthropic import ChatAnthropic
+
+from gemlift import config
+from gemlift.agent.graph import build_query_graph
+from gemlift.agent.state import AgentState
+from gemlift.evaluation.dataset import load_eval_dataset
+from gemlift.evaluation.pipeline_eval import run_evaluation
+from gemlift.indexing.repository.chroma import get_vector_store
+from gemlift.ingestion.pipeline import run_ingestion
+from gemlift.retrieval.retriever import build_retriever
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -33,8 +43,6 @@ def main() -> None:
 )
 def ingest(source: str, splitter: str) -> None:
     """Crawl documentation sources and index into Chroma."""
-    from gemlift.ingestion.pipeline import run_ingestion
-
     click.echo(f"Ingesting {source!r} docs with {splitter!r} splitter...")
     state = run_ingestion(library=source, splitter_strategy=splitter)
     click.echo(f"Indexed {state['indexed_count']} chunks into Chroma.")
@@ -47,20 +55,11 @@ def ingest(source: str, splitter: str) -> None:
 @click.option("--to-version", default="", help="Target version.")
 def ask(question: str, library: str, from_version: str, to_version: str) -> None:
     """Ask an upgrade question and get an answer from the RAG agent."""
-    from gemlift import config
-    from gemlift.agent.graph import build_query_graph
-    from gemlift.agent.state import AgentState
-    from gemlift.indexing.vector_store import get_vector_store
-    from langchain_anthropic import ChatAnthropic
-
     if not config.ANTHROPIC_API_KEY:
         click.echo("Error: ANTHROPIC_API_KEY is not set.", err=True)
         sys.exit(1)
 
-    llm = ChatAnthropic(
-        model=config.CLAUDE_MODEL,
-        api_key=config.ANTHROPIC_API_KEY,
-    )
+    llm = ChatAnthropic(model=config.CLAUDE_MODEL, api_key=config.ANTHROPIC_API_KEY)
     store = get_vector_store(backend="chroma")
     graph = build_query_graph(store, llm)
 
@@ -82,8 +81,7 @@ def ask(question: str, library: str, from_version: str, to_version: str) -> None
     if result["retrieved_docs"]:
         click.echo(f"\nSources ({len(result['retrieved_docs'])} docs):")
         for doc in result["retrieved_docs"]:
-            src = doc.metadata.get("source", "unknown")
-            click.echo(f"  - {src}")
+            click.echo(f"  - {doc.metadata.get('source', 'unknown')}")
 
 
 @main.command()
@@ -99,13 +97,6 @@ def ask(question: str, library: str, from_version: str, to_version: str) -> None
 )
 def eval(dataset: str | None, output: str | None) -> None:
     """Run RAG pipeline evaluation and print ragas metrics."""
-    from gemlift import config
-    from gemlift.evaluation.dataset import load_eval_dataset
-    from gemlift.evaluation.pipeline_eval import run_evaluation
-    from gemlift.indexing.vector_store import get_vector_store
-    from gemlift.retrieval.retriever import build_retriever
-    from langchain_anthropic import ChatAnthropic
-
     if not config.ANTHROPIC_API_KEY:
         click.echo("Error: ANTHROPIC_API_KEY is not set.", err=True)
         sys.exit(1)
@@ -113,10 +104,7 @@ def eval(dataset: str | None, output: str | None) -> None:
     eval_data = load_eval_dataset(dataset)
     click.echo(f"Loaded {len(eval_data)} evaluation examples.")
 
-    llm = ChatAnthropic(
-        model=config.CLAUDE_MODEL,
-        api_key=config.ANTHROPIC_API_KEY,
-    )
+    llm = ChatAnthropic(model=config.CLAUDE_MODEL, api_key=config.ANTHROPIC_API_KEY)
     store = get_vector_store(backend="chroma")
     retriever = build_retriever(store)
 

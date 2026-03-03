@@ -8,7 +8,7 @@ from langchain_core.documents import Document
 from unittest.mock import MagicMock, patch
 
 from gemlift.evaluation.metrics import precision_at_k, mean_reciprocal_rank
-from gemlift.indexing.vector_store import get_vector_store
+from gemlift.indexing.repository.chroma import get_vector_store
 from gemlift.retrieval.retriever import build_retriever
 
 

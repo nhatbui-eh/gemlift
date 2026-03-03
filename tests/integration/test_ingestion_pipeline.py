@@ -27,7 +27,7 @@ def test_ingestion_pipeline_indexes_documents(mocker, tmp_chroma_dir):
         ),
     ]
 
-    mocker.patch("gemlift.ingestion.loaders.load_documents", return_value=mock_docs)
+    mocker.patch("gemlift.ingestion.pipeline.load_documents", return_value=mock_docs)
 
     state = run_ingestion(
         library="rails",
@@ -46,7 +46,7 @@ def test_ingestion_pipeline_returns_state(mocker, tmp_chroma_dir):
             metadata={"source": "https://ruby-lang.org", "library": "ruby", "doc_type": "release_notes"},
         )
     ]
-    mocker.patch("gemlift.ingestion.loaders.load_documents", return_value=mock_docs)
+    mocker.patch("gemlift.ingestion.pipeline.load_documents", return_value=mock_docs)
 
     state = run_ingestion(
         library="ruby",

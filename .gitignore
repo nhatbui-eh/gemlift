@@ -40,6 +40,9 @@ ENV/
 # Data
 data/raw/**/*
 !data/raw/.gitkeep
+data/models/
+data/chroma_db/
+data/eval/results/
 
 # Testing
 .pytest_cache/

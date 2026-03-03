@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from gemlift import config
-from gemlift.indexing.embeddings import get_embedder
+from gemlift.indexing.embedding.huggingface import get_embedder
 
 # Local model path (downloaded via curl -k to avoid corporate proxy SSL issues)
 LOCAL_MODEL_PATH = str(Path(config.BASE_DIR) / "data" / "models" / "all-MiniLM-L6-v2")

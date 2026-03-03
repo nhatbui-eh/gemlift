@@ -8,6 +8,11 @@ from typing import TypedDict
 from langchain_core.documents import Document
 from langgraph.graph import END, StateGraph
 
+from gemlift.indexing.repository.chroma import get_vector_store
+from gemlift.indexing.splitter.recursive import get_splitter
+from gemlift.ingestion.loaders import load_documents
+from gemlift.ingestion.sources import get_sources_for_library
+
 logger = logging.getLogger(__name__)
 
 
@@ -23,9 +28,6 @@ class IngestionState(TypedDict):
 
 def _crawl_sources(state: IngestionState) -> IngestionState:
     """Load documents from source URLs."""
-    from gemlift.ingestion.loaders import load_documents
-    from gemlift.ingestion.sources import get_sources_for_library
-
     sources = get_sources_for_library(state["library"])
     logger.info("Crawling %d sources for library=%s", len(sources), state["library"])
     raw_docs = load_documents(sources)
@@ -35,8 +37,6 @@ def _crawl_sources(state: IngestionState) -> IngestionState:
 
 def _chunk_documents(state: IngestionState) -> IngestionState:
     """Split documents into chunks."""
-    from gemlift.indexing.splitters import get_splitter
-
     splitter = get_splitter(strategy=state["splitter_strategy"])
     chunked = splitter.split_documents(state["raw_docs"])
     logger.info("Split into %d chunks", len(chunked))
@@ -45,8 +45,6 @@ def _chunk_documents(state: IngestionState) -> IngestionState:
 
 def _embed_and_store(state: IngestionState) -> IngestionState:
     """Embed chunks and store in vector store."""
-    from gemlift.indexing.vector_store import get_vector_store
-
     store = get_vector_store(
         backend="chroma",
         persist_directory=state.get("persist_directory"),
