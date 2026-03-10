@@ -1,3 +1,2 @@
-"""Gemlift — RAG Agent for Ruby/Rails/gem library upgrade guidance."""
-
+"""Gemlift — RAG-based library upgrade assistant."""
 __version__ = "0.1.0"

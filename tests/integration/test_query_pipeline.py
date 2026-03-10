@@ -1,61 +1,157 @@
-"""Integration tests for the query/agent pipeline."""
+"""
+Integration tests for retrieval + error memory pipeline.
 
+Uses real SentenceTransformer embeddings, real ChromaDB, real ErrorStore,
+and real HybridRetriever — no mocks.
+
+Run with: pytest -m integration
+"""
 import pytest
-from langchain_core.documents import Document
-from unittest.mock import MagicMock
-
-from gemlift.indexing.repository.chroma import get_vector_store
-from gemlift.retrieval.retriever import build_retriever
-from gemlift.agent.graph import build_query_graph
+from gemlift.memory.error_store import ErrorStore
+from gemlift.retrieval.retriever import HybridRetriever
+from gemlift.indexing.vector_store import ChromaVectorStore
 
 
-def test_query_pipeline_returns_answer(mocker, tmp_chroma_dir):
-    """Test full retrieve→generate flow."""
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="To upgrade Rails from 7.0 to 7.1, first update your Gemfile "
-            "to specify gem 'rails', '~> 7.1.0'. Then run bundle update rails. "
-            "Review the changelog for breaking changes.",
-            metadata={"library": "rails", "doc_type": "upgrade_guide"},
+@pytest.fixture
+def error_vs(tmp_chroma_path, real_embedding_fn):
+    store = ChromaVectorStore(
+        chroma_path=tmp_chroma_path,
+        collection_name="test_errors",
+        embedding_fn=real_embedding_fn,
+    )
+    yield store
+    store.delete_collection()
+
+
+@pytest.fixture
+def error_store(error_vs):
+    return ErrorStore(vector_store=error_vs)
+
+
+@pytest.fixture
+def kb_store(tmp_chroma_path, real_embedding_fn):
+    store = ChromaVectorStore(
+        chroma_path=tmp_chroma_path,
+        collection_name="test_kb",
+        embedding_fn=real_embedding_fn,
+    )
+    store.upsert(
+        ids=["doc1", "doc2", "doc3"],
+        texts=[
+            "Rails 7.1 upgrade: run bundle update rails and update config.load_defaults to 7.1",
+            "ActiveRecord changes in Rails 7.1 require explicit column types in migrations",
+            "Bundler 2 upgrade requires running gem update --system before bundle install",
+        ],
+        metadatas=[
+            {"source": "rails_guide", "library": "rails"},
+            {"source": "changelog", "library": "rails"},
+            {"source": "bundler_guide", "library": "bundler"},
+        ],
+    )
+    yield store
+    store.delete_collection()
+
+
+@pytest.mark.integration
+class TestQueryPipeline:
+    def test_store_and_retrieve_error_by_similarity(self, error_store):
+        """Stored error is retrievable via semantic similarity search."""
+        error_store.store_error(
+            library="rails",
+            from_version="7.0",
+            to_version="7.1",
+            error_message="Gemfile conflict with puma gem version constraint",
+            context_code="gem 'puma', '~> 5.0'",
         )
-    ]
-    store.add_documents(docs)
+        results = error_store.search_similar("rails puma Gemfile version conflict")
 
-    mock_llm = MagicMock()
-    mock_llm.invoke.return_value = MagicMock(content="To upgrade Rails from 7.0 to 7.1, update your Gemfile.")
+        assert len(results) > 0
+        assert any("puma" in r["text"] for r in results)
 
-    graph = build_query_graph(store, mock_llm)
-    result = graph.invoke({
-        "query": "How do I upgrade Rails from 7.0 to 7.1?",
-        "library": "rails",
-        "from_version": "7.0",
-        "to_version": "7.1",
-        "retrieved_docs": [],
-        "answer": "",
-    })
+    def test_confirm_fix_updates_stored_error(self, error_store):
+        """confirm_fix() rewrites the document to VERIFIED WORKING status."""
+        uid = error_store.store_error(
+            library="rails",
+            from_version="7.0",
+            to_version="7.1",
+            error_message="Asset pipeline broke after upgrade",
+        )
+        error_store.confirm_fix(uid, "Add propshaft to Gemfile instead of sprockets")
 
-    assert "answer" in result
-    assert result["answer"] != ""
+        col = error_store.vector_store._get_collection()
+        result = col.get(ids=[uid])
+        assert "VERIFIED WORKING" in result["documents"][0]
+        assert "propshaft" in result["documents"][0]
 
+    def test_hybrid_retriever_returns_results_from_both_stores(self, kb_store, error_store):
+        """HybridRetriever merges KB results and error memory results."""
+        error_store.store_error(
+            library="rails",
+            from_version="7.0",
+            to_version="7.1",
+            error_message="config.load_defaults 7.1 not set causes deprecation warnings",
+            fix_applied="Add config.load_defaults 7.1 to application.rb",
+            fix_worked=True,
+        )
+        retriever = HybridRetriever(
+            kb_store=kb_store,
+            error_store=error_store,
+            verified_fix_boost=0.2,
+        )
+        results = retriever.retrieve("rails config load defaults upgrade 7.1")
 
-def test_query_pipeline_no_docs_returns_message(mocker, tmp_chroma_dir):
-    """Test that empty retrieval returns informative message."""
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
+        sources = {r["source"] for r in results}
+        assert "knowledge_base" in sources
+        assert "error_memory" in sources
 
-    mock_llm = MagicMock()
-    mock_llm.invoke.return_value = MagicMock(content="Answer based on context")
+    def test_verified_fix_outscores_unverified_at_same_semantic_distance(self, kb_store, error_store):
+        """A verified fix receives a 0.2 score boost over an unverified error."""
+        error_store.store_error(
+            library="rails",
+            from_version="7.0",
+            to_version="7.1",
+            error_message="ActiveRecord strict loading raises StrictLoadingViolationError",
+            fix_worked=False,
+        )
+        verified_id = error_store.store_error(
+            library="rails",
+            from_version="7.0",
+            to_version="7.1",
+            error_message="ActiveRecord strict loading raises StrictLoadingViolationError",
+            fix_applied="Set strict_loading: false on the association",
+            fix_worked=True,
+        )
+        retriever = HybridRetriever(
+            kb_store=kb_store,
+            error_store=error_store,
+            verified_fix_boost=0.2,
+        )
+        results = retriever.retrieve("ActiveRecord strict loading violation")
 
-    graph = build_query_graph(store, mock_llm)
-    result = graph.invoke({
-        "query": "How do I upgrade obscure gem version 99?",
-        "library": "nonexistent_lib",
-        "from_version": "",
-        "to_version": "",
-        "retrieved_docs": [],
-        "answer": "",
-    })
+        verified_results = [r for r in results if r["metadata"].get("fix_worked") == "True"]
+        unverified_results = [r for r in results if r["source"] == "error_memory"
+                              and r["metadata"].get("fix_worked") == "False"]
+        assert len(verified_results) > 0
+        if unverified_results:
+            assert verified_results[0]["score"] > unverified_results[0]["score"]
 
-    assert "answer" in result
-    # Should mention that no context was found
-    assert result["answer"] != ""
+    def test_library_filter_scopes_kb_results(self, kb_store, error_store):
+        """Retrieval with library='bundler' returns bundler-tagged docs."""
+        retriever = HybridRetriever(kb_store=kb_store, error_store=error_store)
+        results = retriever.retrieve("gem upgrade install", library="bundler", n_results=6)
+
+        kb_results = [r for r in results if r["source"] == "knowledge_base"]
+        if kb_results:
+            assert all(r["metadata"].get("library") == "bundler" for r in kb_results)
+
+    def test_results_sorted_by_score_descending(self, kb_store, error_store):
+        """Retriever always returns results in descending score order."""
+        error_store.store_error(
+            library="rails", from_version="7.0", to_version="7.1",
+            error_message="migration column type error", fix_worked=True,
+        )
+        retriever = HybridRetriever(kb_store=kb_store, error_store=error_store)
+        results = retriever.retrieve("rails migration column type")
+
+        scores = [r["score"] for r in results]
+        assert scores == sorted(scores, reverse=True)

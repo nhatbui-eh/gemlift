@@ -1,105 +1,70 @@
-"""Tests for vector store implementations — written before implementation (TDD)."""
-
+"""Unit tests for ChromaDB vector store."""
 import pytest
-from langchain_core.documents import Document
-
-from gemlift.indexing.repository.chroma import get_vector_store
-
-
-def test_get_vector_store_chroma(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    assert store is not None
+from unittest.mock import MagicMock, patch
+from gemlift.indexing.vector_store import ChromaVectorStore
 
 
-def test_get_vector_store_unknown_backend_raises(tmp_chroma_dir):
-    with pytest.raises(ValueError, match="Unknown backend"):
-        get_vector_store(backend="nonexistent", persist_directory=tmp_chroma_dir)
-
-
-def test_add_and_search_documents(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="Rails 7.1 upgrade guide with new features",
-            metadata={"library": "rails", "version": "7.1"},
-        ),
-        Document(
-            page_content="Ruby 3.2 performance improvements with YJIT",
-            metadata={"library": "ruby", "version": "3.2"},
-        ),
-    ]
-    store.add_documents(docs)
-
-    results = store.similarity_search("Rails upgrade", k=2)
-    assert len(results) > 0
-    # Should find the Rails document
-    texts = [r.page_content for r in results]
-    assert any("Rails" in t for t in texts)
-
-
-def test_similarity_search_returns_k_results(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content=f"Document {i} about gem upgrades and Ruby on Rails",
-            metadata={"library": "rails", "index": i},
-        )
-        for i in range(5)
-    ]
-    store.add_documents(docs)
-
-    results = store.similarity_search("gem upgrade", k=3)
-    assert len(results) == 3
-
-
-def test_similarity_search_metadata_preserved(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="Rails 7.1 upgrade from 7.0",
-            metadata={"library": "rails", "version": "7.1", "doc_type": "upgrade_guide"},
-        )
-    ]
-    store.add_documents(docs)
-
-    results = store.similarity_search("Rails upgrade", k=1)
-    assert len(results) > 0
-    assert results[0].metadata["library"] == "rails"
-    assert results[0].metadata["version"] == "7.1"
-
-
-def test_similarity_search_with_filter(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="Rails 7.1 upgrade guide steps and migration",
-            metadata={"library": "rails"},
-        ),
-        Document(
-            page_content="Ruby 3.2 new features and performance with YJIT enabled",
-            metadata={"library": "ruby"},
-        ),
-        Document(
-            page_content="Rails asset pipeline configuration and changes",
-            metadata={"library": "rails"},
-        ),
-    ]
-    store.add_documents(docs)
-
-    results = store.similarity_search(
-        "upgrade guide", k=5, filter={"library": "rails"}
+@pytest.fixture
+def mock_chroma(tmp_path):
+    store = ChromaVectorStore(
+        chroma_path=str(tmp_path / "chroma"),
+        collection_name="test_collection",
     )
-    assert all(r.metadata["library"] == "rails" for r in results)
+    mock_col = MagicMock()
+    store._collection = mock_col
+    return store, mock_col
 
 
-def test_as_retriever_returns_retriever(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="Rails upgrade documentation",
-            metadata={"library": "rails"},
+class TestChromaVectorStore:
+    def test_upsert_calls_collection(self, mock_chroma):
+        store, mock_col = mock_chroma
+        store.upsert(
+            ids=["id1", "id2"],
+            texts=["text1", "text2"],
+            metadatas=[{"key": "val"}, {"key": "val2"}],
         )
-    ]
-    store.add_documents(docs)
-    retriever = store.as_retriever(search_kwargs={"k": 2})
-    assert retriever is not None
+        mock_col.upsert.assert_called_once()
+
+    def test_upsert_sanitizes_metadata(self, mock_chroma):
+        store, mock_col = mock_chroma
+        store.upsert(
+            ids=["id1"],
+            texts=["text"],
+            metadatas=[{"list_val": [1, 2, 3], "str_val": "ok", "int_val": 42}],
+        )
+        call_kwargs = mock_col.upsert.call_args
+        metadatas = call_kwargs[1]["metadatas"] if call_kwargs[1] else call_kwargs[0][2]
+        assert metadatas[0]["str_val"] == "ok"
+        assert metadatas[0]["int_val"] == 42
+        # list should be stringified
+        assert isinstance(metadatas[0]["list_val"], str)
+
+    def test_query_returns_list_of_dicts(self, mock_chroma):
+        store, mock_col = mock_chroma
+        mock_col.count.return_value = 5
+        mock_col.query.return_value = {
+            "documents": [["doc1", "doc2"]],
+            "metadatas": [[{"source": "x"}, {"source": "y"}]],
+            "distances": [[0.1, 0.3]],
+        }
+        results = store.query("test query", n_results=2)
+        assert len(results) == 2
+        assert results[0]["text"] == "doc1"
+        assert results[0]["distance"] == 0.1
+
+    def test_query_returns_empty_when_no_documents(self, mock_chroma):
+        store, mock_col = mock_chroma
+        mock_col.count.return_value = 0
+        results = store.query("test query")
+        assert results == []
+
+    def test_count_returns_integer(self, mock_chroma):
+        store, mock_col = mock_chroma
+        mock_col.count.return_value = 42
+        assert store.count() == 42
+
+    def test_query_handles_exception(self, mock_chroma):
+        store, mock_col = mock_chroma
+        mock_col.count.side_effect = Exception("DB error")
+        results = store.query("test")
+        assert results == []

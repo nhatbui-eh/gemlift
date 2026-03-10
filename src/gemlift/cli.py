@@ -1,119 +1,160 @@
-"""CLI: gemlift ingest / ask / eval."""
-
-from __future__ import annotations
-
+"""Click CLI for gemlift."""
+import asyncio
 import logging
 import sys
+from pathlib import Path
 
 import click
-from langchain_anthropic import ChatAnthropic
 
-from gemlift import config
-from gemlift.agent.graph import build_query_graph
-from gemlift.agent.state import AgentState
-from gemlift.evaluation.dataset import load_eval_dataset
-from gemlift.evaluation.pipeline_eval import run_evaluation
-from gemlift.indexing.repository.chroma import get_vector_store
-from gemlift.ingestion.pipeline import run_ingestion
-from gemlift.retrieval.retriever import build_retriever
+from .config import settings
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-logger = logging.getLogger(__name__)
+
+def _setup_logging(level: str):
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s — %(message)s",
+    )
+
+
+def _build_components():
+    """Build all components from config."""
+    from .ingestion import WebCrawler, DocumentChunker, IngestionPipeline
+    from .indexing import SentenceTransformerEmbedder, ChromaVectorStore
+    from .memory import ErrorStore
+    from .retrieval import HybridRetriever
+    from .agent import build_upgrade_agent
+
+    embedder = SentenceTransformerEmbedder(
+        model_path=settings.embedding_model_path,
+        model_name=settings.embedding_model_name,
+    )
+
+    # Use chromadb's built-in sentence-transformer embedding function
+    from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+    emb_fn = SentenceTransformerEmbeddingFunction(
+        model_name=settings.embedding_model_name
+    )
+
+    kb_store = ChromaVectorStore(
+        chroma_path=settings.chroma_path,
+        collection_name=settings.knowledge_collection,
+        embedding_fn=emb_fn,
+    )
+    error_vs = ChromaVectorStore(
+        chroma_path=settings.chroma_path,
+        collection_name=settings.error_collection,
+        embedding_fn=emb_fn,
+    )
+    error_store = ErrorStore(vector_store=error_vs)
+
+    crawler = WebCrawler()
+    chunker = DocumentChunker(
+        chunk_size=settings.chunk_size,
+        chunk_overlap=settings.chunk_overlap,
+    )
+    pipeline = IngestionPipeline(crawler=crawler, chunker=chunker, vector_store=kb_store)
+    retriever = HybridRetriever(
+        kb_store=kb_store,
+        error_store=error_store,
+        verified_fix_boost=settings.verified_fix_boost,
+    )
+    return pipeline, retriever, error_store
 
 
 @click.group()
-def main() -> None:
-    """Gemlift — RAG agent for Ruby/Rails/gem library upgrade guidance."""
+@click.option("--log-level", default=settings.log_level, help="Logging level")
+def cli(log_level: str):
+    """Gemlift — RAG-based library upgrade assistant."""
+    _setup_logging(log_level)
 
 
-@main.command()
-@click.option(
-    "--source",
-    default="rails",
-    show_default=True,
-    type=click.Choice(["rails", "ruby", "bundler", "all"]),
-    help="Library sources to ingest.",
-)
-@click.option(
-    "--splitter",
-    default="recursive",
-    show_default=True,
-    type=click.Choice(["recursive", "semantic"]),
-    help="Text splitting strategy.",
-)
-def ingest(source: str, splitter: str) -> None:
-    """Crawl documentation sources and index into Chroma."""
-    click.echo(f"Ingesting {source!r} docs with {splitter!r} splitter...")
-    state = run_ingestion(library=source, splitter_strategy=splitter)
-    click.echo(f"Indexed {state['indexed_count']} chunks into Chroma.")
+@cli.command()
+@click.option("--library", "-l", multiple=True, help="Library to ingest (default: all)")
+@click.option("--url", "-u", multiple=True, help="Custom URL to ingest")
+def ingest(library, url):
+    """Crawl and ingest upgrade documentation."""
+    pipeline, _, _ = _build_components()
+
+    async def run():
+        if url:
+            stats = await pipeline.ingest_urls(list(url))
+        else:
+            libs = list(library) if library else None
+            all_stats = {"docs": 0, "chunks": 0}
+            libs_to_process = libs or ["rails", "ruby", "bundler"]
+            for lib in libs_to_process:
+                stats = await pipeline.ingest_library(lib)
+                all_stats["docs"] += stats["docs"]
+                all_stats["chunks"] += stats["chunks"]
+            stats = all_stats
+        click.echo(f"Ingested {stats['docs']} documents, {stats['chunks']} chunks.")
+
+    asyncio.run(run())
 
 
-@main.command()
+@cli.command()
 @click.argument("question")
-@click.option("--library", default="", help="Filter by library (rails/ruby/bundler).")
-@click.option("--from-version", default="", help="Source version.")
-@click.option("--to-version", default="", help="Target version.")
-def ask(question: str, library: str, from_version: str, to_version: str) -> None:
-    """Ask an upgrade question and get an answer from the RAG agent."""
-    if not config.ANTHROPIC_API_KEY:
-        click.echo("Error: ANTHROPIC_API_KEY is not set.", err=True)
-        sys.exit(1)
+@click.option("--library", "-l", default=None)
+@click.option("--from-version", "-f", default="", help="From version")
+@click.option("--to-version", "-t", default="", help="To version")
+def ask(question, library, from_version, to_version):
+    """Ask the upgrade agent a question."""
+    from langchain_anthropic import ChatAnthropic
+    from .agent import build_upgrade_agent
+    from .agent.graph import run_upgrade
 
-    llm = ChatAnthropic(model=config.CLAUDE_MODEL, api_key=config.ANTHROPIC_API_KEY)
-    store = get_vector_store(backend="chroma")
-    graph = build_query_graph(store, llm)
+    _, retriever, _ = _build_components()
 
-    state: AgentState = {
-        "query": question,
-        "library": library,
-        "from_version": from_version,
-        "to_version": to_version,
-        "retrieved_docs": [],
-        "answer": "",
-    }
-
-    click.echo(f"Querying: {question!r}")
-    result = graph.invoke(state)
-    click.echo("\n" + "=" * 60)
-    click.echo(result["answer"])
-    click.echo("=" * 60)
-
-    if result["retrieved_docs"]:
-        click.echo(f"\nSources ({len(result['retrieved_docs'])} docs):")
-        for doc in result["retrieved_docs"]:
-            click.echo(f"  - {doc.metadata.get('source', 'unknown')}")
+    llm = ChatAnthropic(
+        model=settings.llm_model,
+        api_key=settings.anthropic_api_key,
+    )
+    agent = build_upgrade_agent(retriever, llm)
+    result = run_upgrade(
+        agent,
+        library=library or "rails",
+        from_version=from_version or "unknown",
+        to_version=to_version or "latest",
+        task=question,
+    )
+    click.echo(result.get("response", "No response generated."))
 
 
-@main.command()
-@click.option(
-    "--dataset",
-    default=None,
-    help="Path to eval QA dataset JSON (uses builtin if not provided).",
-)
-@click.option(
-    "--output",
-    default=None,
-    help="Directory to write results JSON.",
-)
-def eval(dataset: str | None, output: str | None) -> None:
-    """Run RAG pipeline evaluation and print ragas metrics."""
-    if not config.ANTHROPIC_API_KEY:
-        click.echo("Error: ANTHROPIC_API_KEY is not set.", err=True)
-        sys.exit(1)
+@cli.command("report-error")
+@click.option("--library", "-l", required=True)
+@click.option("--from-version", "-f", required=True)
+@click.option("--to-version", "-t", required=True)
+@click.option("--error", "-e", required=True, help="Error message")
+@click.option("--context", "-c", default="", help="Code context")
+def report_error(library, from_version, to_version, error, context):
+    """Report a failed upgrade attempt to the error memory."""
+    _, _, error_store = _build_components()
+    uid = error_store.store_error(
+        library=library,
+        from_version=from_version,
+        to_version=to_version,
+        error_message=error,
+        context_code=context,
+    )
+    click.echo(f"Stored error. ID: {uid}")
 
-    eval_data = load_eval_dataset(dataset)
-    click.echo(f"Loaded {len(eval_data)} evaluation examples.")
 
-    llm = ChatAnthropic(model=config.CLAUDE_MODEL, api_key=config.ANTHROPIC_API_KEY)
-    store = get_vector_store(backend="chroma")
-    retriever = build_retriever(store)
+@cli.command("confirm-fix")
+@click.argument("error_id")
+@click.argument("fix_text")
+def confirm_fix(error_id, fix_text):
+    """Mark an error as having a verified fix."""
+    _, _, error_store = _build_components()
+    error_store.confirm_fix(error_id, fix_text)
+    click.echo(f"Fix confirmed for error {error_id}.")
 
-    out_dir = output or config.EVAL_RESULTS_DIR
-    results = run_evaluation(eval_data, retriever, llm, output_dir=out_dir)
 
-    click.echo("\n" + "=" * 60)
-    click.echo("RAG Evaluation Results")
-    click.echo("=" * 60)
-    for metric, score in results["scores"].items():
-        click.echo(f"  {metric:<30} {score:.4f}")
-    click.echo(f"\nResults written to: {out_dir}")
+@cli.command()
+@click.option("--hour", default="02:00", help="Daily refresh time (HH:MM)")
+def refresh(hour):
+    """Start the scheduled knowledge refresh daemon."""
+    from .scheduler import KnowledgeRefresher
+    pipeline, _, _ = _build_components()
+    refresher = KnowledgeRefresher(pipeline=pipeline)
+    click.echo(f"Starting knowledge refresher (daily at {hour})...")
+    refresher.run_scheduler()

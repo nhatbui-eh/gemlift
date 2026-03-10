@@ -1,103 +1,48 @@
-"""LangGraph ingestion pipeline: crawl → chunk → embed and store."""
-
-from __future__ import annotations
-
+"""End-to-end ingestion pipeline: crawl → chunk → embed → store."""
+import hashlib
 import logging
-from typing import TypedDict
-
-from langchain_core.documents import Document
-from langgraph.graph import END, StateGraph
-
-from gemlift.indexing.repository.chroma import get_vector_store
-from gemlift.indexing.splitter.recursive import get_splitter
-from gemlift.ingestion.loaders import load_documents
-from gemlift.ingestion.sources import get_sources_for_library
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
 
-class IngestionState(TypedDict):
-    library: str
-    splitter_strategy: str
-    persist_directory: str | None
-    sources: list[dict]
-    raw_docs: list[Document]
-    chunked_docs: list[Document]
-    indexed_count: int
+class IngestionPipeline:
+    def __init__(self, crawler, chunker, vector_store):
+        self.crawler = crawler
+        self.chunker = chunker
+        self.vector_store = vector_store
 
+    async def ingest_urls(self, urls: list[str]) -> dict[str, int]:
+        """Ingest a list of URLs into the vector store. Returns stats."""
+        docs = await self.crawler.crawl_all(urls)
+        return self._process_docs(docs)
 
-def _crawl_sources(state: IngestionState) -> IngestionState:
-    """Load documents from source URLs."""
-    sources = get_sources_for_library(state["library"])
-    logger.info("Crawling %d sources for library=%s", len(sources), state["library"])
-    raw_docs = load_documents(sources)
-    logger.info("Loaded %d raw documents", len(raw_docs))
-    return {**state, "sources": sources, "raw_docs": raw_docs}
+    async def ingest_library(self, library: str) -> dict[str, int]:
+        """Ingest all known sources for a library."""
+        docs = await self.crawler.crawl_library(library)
+        return self._process_docs(docs, library=library)
 
+    def _process_docs(self, docs: list[dict], library: str | None = None) -> dict[str, int]:
+        total_chunks = 0
+        for doc in docs:
+            if not doc.get("content"):
+                continue
+            chunks = self.chunker.split(doc)
+            if not chunks:
+                continue
 
-def _chunk_documents(state: IngestionState) -> IngestionState:
-    """Split documents into chunks."""
-    splitter = get_splitter(strategy=state["splitter_strategy"])
-    chunked = splitter.split_documents(state["raw_docs"])
-    logger.info("Split into %d chunks", len(chunked))
-    return {**state, "chunked_docs": chunked}
+            ids, texts, metadatas = [], [], []
+            for i, chunk in enumerate(chunks):
+                uid = hashlib.md5(f"{doc['url']}::{i}".encode()).hexdigest()
+                meta = {**chunk["metadata"]}
+                if library:
+                    meta["library"] = library
+                ids.append(uid)
+                texts.append(chunk["text"])
+                metadatas.append(meta)
 
+            self.vector_store.upsert(ids=ids, texts=texts, metadatas=metadatas)
+            total_chunks += len(chunks)
+            logger.info("Ingested %d chunks from %s", len(chunks), doc["url"])
 
-def _embed_and_store(state: IngestionState) -> IngestionState:
-    """Embed chunks and store in vector store."""
-    store = get_vector_store(
-        backend="chroma",
-        persist_directory=state.get("persist_directory"),
-    )
-    store.add_documents(state["chunked_docs"])
-    count = len(state["chunked_docs"])
-    logger.info("Indexed %d chunks into Chroma", count)
-    return {**state, "indexed_count": count}
-
-
-def _build_ingestion_graph() -> StateGraph:
-    graph = StateGraph(IngestionState)
-    graph.add_node("crawl_sources", _crawl_sources)
-    graph.add_node("chunk_documents", _chunk_documents)
-    graph.add_node("embed_and_store", _embed_and_store)
-
-    graph.set_entry_point("crawl_sources")
-    graph.add_edge("crawl_sources", "chunk_documents")
-    graph.add_edge("chunk_documents", "embed_and_store")
-    graph.add_edge("embed_and_store", END)
-
-    return graph.compile()
-
-
-_INGESTION_GRAPH = None
-
-
-def run_ingestion(
-    library: str = "rails",
-    splitter_strategy: str = "recursive",
-    persist_directory: str | None = None,
-) -> IngestionState:
-    """Run the full ingestion pipeline.
-
-    Args:
-        library: Library to ingest ("rails", "ruby", "bundler", "all").
-        splitter_strategy: Text splitting strategy ("recursive", "semantic").
-        persist_directory: Chroma DB path (uses config default if None).
-
-    Returns:
-        Final IngestionState with indexed_count set.
-    """
-    global _INGESTION_GRAPH
-    if _INGESTION_GRAPH is None:
-        _INGESTION_GRAPH = _build_ingestion_graph()
-
-    initial_state: IngestionState = {
-        "library": library,
-        "splitter_strategy": splitter_strategy,
-        "persist_directory": persist_directory,
-        "sources": [],
-        "raw_docs": [],
-        "chunked_docs": [],
-        "indexed_count": 0,
-    }
-    return _INGESTION_GRAPH.invoke(initial_state)
+        return {"docs": len(docs), "chunks": total_chunks}

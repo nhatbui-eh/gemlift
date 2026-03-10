@@ -1,0 +1,11 @@
+one:
+  title: MyString
+  rating: PG
+  description: MyText
+  release_date: 2013-01-01 00:00:00
+
+two:
+  title: AnotherString
+  rating: R
+  description: AnotherText
+  release_date: 2014-01-01 00:00:00

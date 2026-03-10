@@ -1,60 +1,94 @@
-"""Integration tests for the ingestion pipeline."""
+"""
+Integration tests for the ingestion pipeline.
 
+Uses real WebCrawler (crawl4ai), real SentenceTransformer embeddings,
+real ChromaDB, and real DocumentChunker — no mocks.
+
+Requires network access. Run with: pytest -m integration
+Skip network tests:          pytest -m "integration and not network"
+"""
 import pytest
-from langchain_core.documents import Document
+from gemlift.ingestion.crawler import WebCrawler
+from gemlift.ingestion.chunker import DocumentChunker
+from gemlift.ingestion.pipeline import IngestionPipeline
+from gemlift.indexing.vector_store import ChromaVectorStore
 
-from gemlift.ingestion.pipeline import run_ingestion
+
+# A small, stable page that crawl4ai can fetch without heavy JS rendering
+BUNDLER_UPGRADE_URL = "https://bundler.io/guides/bundler_2_upgrade.html"
 
 
-def test_ingestion_pipeline_indexes_documents(mocker, tmp_chroma_dir):
-    """Test full crawl→chunk→index flow."""
-    mock_docs = [
-        Document(
-            page_content="Rails 7.1 release notes. " * 30,
-            metadata={
-                "source": "https://guides.rubyonrails.org/7_1_release_notes.html",
-                "library": "rails",
-                "doc_type": "release_notes",
-            },
-        ),
-        Document(
-            page_content="Upgrading to Rails 7.1. " * 30,
-            metadata={
-                "source": "https://guides.rubyonrails.org/upgrading_ruby_on_rails.html",
-                "library": "rails",
-                "doc_type": "upgrade_guide",
-            },
-        ),
-    ]
+@pytest.fixture
+def kb_store(tmp_chroma_path, real_embedding_fn):
+    store = ChromaVectorStore(
+        chroma_path=tmp_chroma_path,
+        collection_name="test_kb",
+        embedding_fn=real_embedding_fn,
+    )
+    yield store
+    store.delete_collection()
 
-    mocker.patch("gemlift.ingestion.pipeline.load_documents", return_value=mock_docs)
 
-    state = run_ingestion(
-        library="rails",
-        splitter_strategy="recursive",
-        persist_directory=tmp_chroma_dir,
+@pytest.fixture
+def pipeline(kb_store):
+    return IngestionPipeline(
+        crawler=WebCrawler(),
+        chunker=DocumentChunker(chunk_size=500, chunk_overlap=50),
+        vector_store=kb_store,
     )
 
-    assert state["indexed_count"] > 0
-    assert len(state["chunked_docs"]) > 0
 
+@pytest.mark.integration
+@pytest.mark.network
+@pytest.mark.slow
+class TestIngestionPipeline:
+    @pytest.mark.asyncio
+    async def test_crawl_chunk_embed_store(self, pipeline, kb_store):
+        """Crawl a real URL → chunk → embed → store in ChromaDB."""
+        stats = await pipeline.ingest_urls([BUNDLER_UPGRADE_URL])
 
-def test_ingestion_pipeline_returns_state(mocker, tmp_chroma_dir):
-    mock_docs = [
-        Document(
-            page_content="Ruby 3.2 features. " * 30,
-            metadata={"source": "https://ruby-lang.org", "library": "ruby", "doc_type": "release_notes"},
-        )
-    ]
-    mocker.patch("gemlift.ingestion.pipeline.load_documents", return_value=mock_docs)
+        assert stats["docs"] == 1
+        assert stats["chunks"] > 0
+        assert kb_store.count() == stats["chunks"]
 
-    state = run_ingestion(
-        library="ruby",
-        splitter_strategy="recursive",
-        persist_directory=tmp_chroma_dir,
-    )
+    @pytest.mark.asyncio
+    async def test_retrieved_chunks_are_semantically_relevant(self, pipeline, kb_store):
+        """After ingest, semantic search returns text related to the query."""
+        await pipeline.ingest_urls([BUNDLER_UPGRADE_URL])
 
-    assert "raw_docs" in state
-    assert "chunked_docs" in state
-    assert "indexed_count" in state
-    assert state["indexed_count"] == len(state["chunked_docs"])
+        results = kb_store.query("bundler upgrade gem install", n_results=3)
+
+        assert len(results) > 0
+        combined = " ".join(r["text"] for r in results).lower()
+        assert "bundler" in combined or "gem" in combined or "bundle" in combined
+
+    @pytest.mark.asyncio
+    async def test_upsert_does_not_duplicate(self, pipeline, kb_store):
+        """Ingesting the same URL twice must not increase the document count."""
+        await pipeline.ingest_urls([BUNDLER_UPGRADE_URL])
+        count_after_first = kb_store.count()
+
+        await pipeline.ingest_urls([BUNDLER_UPGRADE_URL])
+        count_after_second = kb_store.count()
+
+        assert count_after_first == count_after_second
+
+    @pytest.mark.asyncio
+    async def test_ingest_library_tags_metadata(self, kb_store):
+        """Documents ingested via ingest_library() carry the library tag."""
+        crawler = WebCrawler()
+        chunker = DocumentChunker(chunk_size=500, chunk_overlap=50)
+        pipe = IngestionPipeline(crawler=crawler, chunker=chunker, vector_store=kb_store)
+
+        await pipe.ingest_library("bundler")
+
+        results = kb_store.query("bundler upgrade", n_results=5)
+        assert any(r["metadata"].get("library") == "bundler" for r in results)
+
+    def test_empty_docs_produce_no_chunks(self, pipeline, kb_store):
+        """_process_docs with empty-content documents stores nothing."""
+        empty_docs = [{"url": "https://example.com", "content": "", "metadata": {}}]
+        stats = pipeline._process_docs(empty_docs)
+
+        assert stats["chunks"] == 0
+        assert kb_store.count() == 0

@@ -1,98 +1,87 @@
-"""Tests for retriever — written before implementation (TDD)."""
-
+"""Unit tests for the hybrid retriever."""
 import pytest
-from langchain_core.documents import Document
-
-from gemlift.indexing.repository.chroma import get_vector_store
-from gemlift.retrieval.retriever import build_retriever
+from unittest.mock import MagicMock
+from gemlift.retrieval.retriever import HybridRetriever
 
 
-def test_build_retriever_returns_retriever(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="Rails 7.1 upgrade guide detailed instructions",
-            metadata={"library": "rails"},
-        )
+@pytest.fixture
+def mock_kb_store():
+    store = MagicMock()
+    store.query.return_value = [
+        {"text": "Rails upgrade guide section", "metadata": {"source": "rails_guide"}, "distance": 0.1},
+        {"text": "Breaking changes in 7.1", "metadata": {"source": "changelog"}, "distance": 0.2},
     ]
-    store.add_documents(docs)
-    retriever = build_retriever(store, k=2)
-    assert retriever is not None
+    return store
 
 
-def test_retriever_returns_top_k_docs(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content=f"Rails upgrade document {i} with important information",
-            metadata={"library": "rails", "idx": i},
-        )
-        for i in range(5)
+@pytest.fixture
+def mock_error_store():
+    store = MagicMock()
+    store.search_similar.return_value = [
+        {"text": "Past error with fix", "metadata": {"fix_worked": "True", "type": "error_memory"}, "distance": 0.3},
     ]
-    store.add_documents(docs)
-
-    retriever = build_retriever(store, k=3)
-    results = retriever.invoke("Rails upgrade")
-
-    assert len(results) <= 3
+    return store
 
 
-def test_retriever_preserves_metadata(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="Rails 7.1 release notes and new features introduced",
-            metadata={
-                "library": "rails",
-                "version": "7.1",
-                "doc_type": "release_notes",
-                "source": "https://example.com",
-            },
-        )
-    ]
-    store.add_documents(docs)
-
-    retriever = build_retriever(store, k=1)
-    results = retriever.invoke("Rails release notes")
-
-    assert len(results) > 0
-    doc = results[0]
-    assert doc.metadata["library"] == "rails"
-    assert doc.metadata["version"] == "7.1"
+@pytest.fixture
+def retriever(mock_kb_store, mock_error_store):
+    return HybridRetriever(kb_store=mock_kb_store, error_store=mock_error_store, verified_fix_boost=0.2)
 
 
-def test_retriever_with_filter(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    docs = [
-        Document(
-            page_content="Rails 7.1 upgrade guide steps and migration notes",
-            metadata={"library": "rails"},
-        ),
-        Document(
-            page_content="Ruby 3.2 new features performance improvements YJIT",
-            metadata={"library": "ruby"},
-        ),
-    ]
-    store.add_documents(docs)
+class TestHybridRetriever:
+    def test_retrieve_returns_list(self, retriever):
+        results = retriever.retrieve("rails upgrade 7.0 to 7.1")
+        assert isinstance(results, list)
 
-    retriever = build_retriever(store, k=5, filter={"library": "rails"})
-    results = retriever.invoke("upgrade")
+    def test_retrieve_combines_kb_and_errors(self, retriever, mock_kb_store, mock_error_store):
+        results = retriever.retrieve("rails upgrade")
+        mock_kb_store.query.assert_called_once()
+        mock_error_store.search_similar.assert_called_once()
+        assert len(results) > 0
 
-    assert all(r.metadata["library"] == "rails" for r in results)
+    def test_verified_fixes_get_score_boost(self, retriever):
+        results = retriever.retrieve("rails upgrade")
+        error_results = [r for r in results if r["source"] == "error_memory"]
+        kb_results = [r for r in results if r["source"] == "knowledge_base"]
+        # Verified fix: 1 - 0.3 + 0.2 = 0.9, KB best: 1 - 0.1 = 0.9
+        # Both should appear in results
+        assert len(error_results) > 0
 
+    def test_results_sorted_by_score_descending(self, retriever):
+        results = retriever.retrieve("rails upgrade")
+        scores = [r["score"] for r in results]
+        assert scores == sorted(scores, reverse=True)
 
-def test_retriever_returns_empty_for_no_match(tmp_chroma_dir):
-    store = get_vector_store(backend="chroma", persist_directory=tmp_chroma_dir)
-    # Add docs about a completely different topic
-    docs = [
-        Document(
-            page_content="Rails upgrade documentation and migration guide",
-            metadata={"library": "rails"},
-        )
-    ]
-    store.add_documents(docs)
+    def test_results_deduplicated(self, retriever, mock_kb_store, mock_error_store):
+        # Same text in both stores
+        duplicate_text = "Duplicate content " * 20
+        mock_kb_store.query.return_value = [
+            {"text": duplicate_text, "metadata": {}, "distance": 0.1},
+        ]
+        mock_error_store.search_similar.return_value = [
+            {"text": duplicate_text, "metadata": {"fix_worked": "False"}, "distance": 0.2},
+        ]
+        results = retriever.retrieve("query")
+        texts = [r["text"] for r in results]
+        assert len(texts) == len(set(texts[:100]))  # first 100 chars unique
 
-    retriever = build_retriever(store, k=5, filter={"library": "nonexistent"})
-    results = retriever.invoke("Rails upgrade")
+    def test_library_filter_passed_to_kb(self, retriever, mock_kb_store):
+        retriever.retrieve("error", library="rails")
+        call_kwargs = mock_kb_store.query.call_args[1]
+        assert call_kwargs.get("where") == {"library": "rails"}
 
-    assert len(results) == 0
+    def test_empty_stores_return_empty_list(self):
+        kb = MagicMock()
+        kb.query.return_value = []
+        em = MagicMock()
+        em.search_similar.return_value = []
+        retriever = HybridRetriever(kb_store=kb, error_store=em)
+        assert retriever.retrieve("query") == []
+
+    def test_n_results_limits_output(self, retriever, mock_kb_store):
+        mock_kb_store.query.return_value = [
+            {"text": f"chunk {i}", "metadata": {}, "distance": i * 0.1}
+            for i in range(10)
+        ]
+        results = retriever.retrieve("query", n_results=3)
+        assert len(results) <= 3

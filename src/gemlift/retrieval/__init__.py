@@ -1,1 +1,3 @@
-"""Retrieval package: retriever built from vector store."""
+from .retriever import HybridRetriever
+
+__all__ = ["HybridRetriever"]

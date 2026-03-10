@@ -1,16 +1,14 @@
-"""AgentState TypedDict for the query LangGraph."""
-
-from __future__ import annotations
-
-from typing import TypedDict
-
-from langchain_core.documents import Document
+"""LangGraph state definition for the upgrade agent."""
+from typing import Annotated, TypedDict
+import operator
 
 
-class AgentState(TypedDict):
-    query: str
+class UpgradeState(TypedDict):
     library: str
     from_version: str
     to_version: str
-    retrieved_docs: list[Document]
-    answer: str
+    task: str
+    retrieved_chunks: list[dict]
+    context: str
+    response: str
+    error: str | None

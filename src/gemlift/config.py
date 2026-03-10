@@ -1,39 +1,39 @@
-"""Settings — env vars, paths, model names."""
-
-import os
 from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from dotenv import load_dotenv
 
-load_dotenv()
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-# Base paths
-BASE_DIR = Path(__file__).parent.parent.parent
-DATA_DIR = BASE_DIR / "data"
+    # Storage
+    chroma_path: str = "./data/chroma_db"
+    knowledge_collection: str = "upgrade_knowledge"
+    error_collection: str = "upgrade_errors"
 
-# LLM
-ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
-CLAUDE_MODEL: str = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
+    # Embeddings
+    embedding_model_path: str = "./data/models/all-MiniLM-L6-v2"
+    embedding_model_name: str = "all-MiniLM-L6-v2"
 
-# Embeddings — defaults to local path to avoid corporate proxy SSL issues
-_default_embedding_model = str(DATA_DIR / "models" / "all-MiniLM-L6-v2")
-EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", _default_embedding_model)
+    # LLM — direct Anthropic
+    llm_backend: str = "anthropic"
+    llm_model: str = "claude-sonnet-4-6"
+    anthropic_api_key: str = ""
 
-# Vector store
-CHROMA_DB_PATH: str = os.getenv("CHROMA_DB_PATH", str(DATA_DIR / "chroma_db"))
-CHROMA_COLLECTION: str = os.getenv("CHROMA_COLLECTION", "gemlift")
+    # LLM — LiteLLM proxy (OpenAI-compatible)
+    litellm_api_key: str = ""
+    litellm_base_url: str = ""
+    litellm_model: str = "claude-sonnet-4-5-20250929"
 
-# Splitter
-CHUNK_SIZE: int = int(os.getenv("CHUNK_SIZE", "1000"))
-CHUNK_OVERLAP: int = int(os.getenv("CHUNK_OVERLAP", "200"))
+    # Chunking
+    chunk_size: int = 800
+    chunk_overlap: int = 100
 
-# Retrieval
-RETRIEVAL_K: int = int(os.getenv("RETRIEVAL_K", "5"))
+    # Retrieval
+    n_kb_results: int = 6
+    n_error_results: int = 4
+    verified_fix_boost: float = 0.2
 
-# Evaluation
-EVAL_DATASET_PATH: str = os.getenv(
-    "EVAL_DATASET_PATH", str(DATA_DIR / "eval" / "questions.json")
-)
-EVAL_RESULTS_DIR: str = os.getenv(
-    "EVAL_RESULTS_DIR", str(DATA_DIR / "eval" / "results")
-)
+    log_level: str = "INFO"
+
+
+settings = Settings()
